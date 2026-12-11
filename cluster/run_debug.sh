@@ -1,21 +1,20 @@
 #!/bin/bash
+#SBATCH --job-name=fluidsim_test
 #SBATCH --partition=debug
-#SBATCH --account= ID
-#SBATCH --time=00:03:00
+#SBATCH --account=c6601
 #SBATCH --nodes=1
 #SBATCH --ntasks=8
-#SBATCH --job-name=ex_job_name
-#SBATCH --output=ex_job_name_%j.log
-#SBATCH --mail-user=user@email.com
+#SBATCH --nodes=1
+#SBATCH --time=00:03:00
+#SBATCH --output=test_CLLJ_N2_%j.log
+#SBATCH --mail-user=estiven.hernandez@ucr.ac.cr
 #SBATCH --mail-type=END,FAIL
 
 
 cd ~/fluidsim_pixi/env-fluidsim-mpi
 eval "$(pixi shell-hook)"
 
-cd ~/CLLJ-Simulations/simulation
-mpirun -n 8 python CLLJ_simulation.py
-
-
+cd ~/Inestabilidad_Barotropica/simulation
+srun --mpi=pmix python CLLJ_simulation.py
 
 

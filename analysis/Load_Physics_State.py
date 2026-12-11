@@ -119,7 +119,9 @@ def load_full_simulation(directory, pattern="state_phys_t*.nc", dtype=np.float64
 
 
 # ===============================================================
-# Lectores de los diagnósticos que FluidSim ya calculó
+# Lectores de los diagnósticos que FluidSim YA calculó
+# (no hay que recalcularlos; varios son espectrales -> más exactos
+#  que las derivadas por np.gradient).
 # Todos reciben el directorio de la corrida (path_run) y buscan el
 # archivo por su nombre estándar. Devuelven dict de arrays de numpy.
 # ===============================================================
@@ -334,3 +336,7 @@ if __name__ == "__main__":
     print("x:", x.shape, "y:", y.shape)
     print("times:", times.shape, times.min(), "->", times.max())
     print("ux/uy/rot:", ux.shape)  # (nt, ny, nx)
+
+    # From here you have everything for your analysis:
+    # - zonal-mean / perturbation decomposition: ux.mean(axis=2) is [u_bar](t, y)
+    # - EKE, CBT, Butterworth filtering, Welch, Rayleigh-Kuo, etc.

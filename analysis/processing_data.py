@@ -41,7 +41,21 @@ LAT_MIN   = 5.0                            # °N en y = 0
 Ly_deg    = 20.0                           # extensión meridional del dominio [°]
 LAT_MAX   = LAT_MIN + Ly_deg               # 25 °N
 TAPER_DEG = 3.0                            # ancho del taper en cada borde [°]
-beta      = 2.29e-11                       # [s^-1 m^-1]
+# beta y U0 se leen de config_experimento.json más abajo (sección 1).
+
+
+def to_ground_frame(field_tx, times, U0, Lx):
+    """
+    Pasa un campo (nt, ..., nx) del marco del modelo al marco de tierra.
+    El modelo integra en x' = x - U0*t, así que
+        f_tierra(x, t) = f_modelo(x - U0*t, t)
+    Corrimiento espectral en x (exacto también para fracciones de celda).
+    """
+    nx = field_tx.shape[-1]
+    kx = 2 * np.pi * np.fft.fftfreq(nx, Lx / nx)
+    shape = (len(times),) + (1,) * (field_tx.ndim - 1)
+    phase = np.exp(-1j * kx * U0 * np.asarray(times).reshape(shape))
+    return np.real(np.fft.ifft(np.fft.fft(field_tx, axis=-1) * phase, axis=-1))
 
 
 # ---------------------------------------------------------------
@@ -73,6 +87,61 @@ directory = sys.argv[1] if len(sys.argv) > 1 else default_dir
 
 estimate_memory_gb(directory)
 x, y, times, u, v, rot = load_full_simulation(directory)
+
+# --- Configuración: U0 (marco del modelo) y beta ---
+cfg = load_config(directory)
+params_xml = load_params_xml(directory)
+cfg_ = cfg if cfg is not None else {}
+
+if "U0_frame_ms" in cfg_:
+    U0 = float(cfg_["U0_frame_ms"])
+else:
+    U0 = 0.0
+    print("[aviso] corrida sin U0_frame_ms (versión vieja): ux queda en el "
+          "marco del modelo, sin la media meridional del jet.")
+
+if "BETA" in cfg_:
+    beta = float(cfg_["BETA"])
+elif params_xml is not None and params_xml.get("beta") is not None:
+    beta = float(params_xml["beta"])
+else:
+    beta = 2.29e-11
+    print("[aviso] beta no encontrado en config ni params_simul.xml; uso 2.29e-11")
+
+# Velocidad zonal en el marco de tierra. U0 es uniforme: no altera u', v',
+# [u'v'], EKE, dū/dy, CBT ni d²ū/dy²; sí altera ū y las velocidades absolutas.
+u += U0
+Lx = (x[1] - x[0]) * len(x)        # dominio periódico: x sin el extremo final
+print(f"U0 = {U0:.3f} m/s   beta = {beta:.4e} s^-1 m^-1")
+
+# --- Ventanas de inyección vs ventanas libres ---
+# Durante la inyección el forzamiento le mete energía a las ondas, así que el
+# presupuesto solo aísla el efecto del jet en las ventanas LIBRES.
+wave_cat = None
+try:
+    wave_cat = load_wave_catalog(directory)
+except Exception as e:
+    print(f"[aviso] no se pudo leer wave_catalog: {e}")
+
+t_birth_d = None
+t_inj_d = None
+if wave_cat is not None and wave_cat.get("t_birth_days", np.array([])).size > 0:
+    t_birth_d = np.asarray(wave_cat["t_birth_days"], dtype=float)
+    if wave_cat.get("t_inject_days", np.array([])).size > 0:
+        t_inj_d = np.asarray(wave_cat["t_inject_days"], dtype=float)
+if t_birth_d is None and cfg_.get("EVENT_SPACING_DAYS") is not None:
+    # respaldo: reconstruir los nacimientos desde la configuración
+    t_birth_d = np.arange(0.0, times[-1] / 86400.0, float(cfg_["EVENT_SPACING_DAYS"]))
+if t_birth_d is not None and t_inj_d is None:
+    t_inj_d = np.full(t_birth_d.shape, float(cfg_.get("T_INJECT_DAYS", 0.25)))
+
+injecting = np.zeros(len(times), dtype=bool)      # True = algún evento inyectando
+if t_birth_d is not None and cfg_.get("ACTIVE_WAVES", True):
+    t_days_all = times / 86400.0
+    for i in range(len(t_birth_d)):
+        s = t_days_all - t_birth_d[i]
+        injecting = injecting | ((s >= 0.0) & (s <= t_inj_d[i]))
+free = ~injecting                                  # ventanas libres
 
 # ===============================================================
 # 2) DESCOMPOSICIÓN DE REYNOLDS
@@ -128,28 +197,42 @@ def fjortoft(dqdy, u_profile):
     """
     Criterio de Fjortoft (refuerza a Rayleigh-Kuo).
     Existe alguna región donde  dq/dy * (ū - ū_s) < 0 ,
-    con ū_s = ū en la latitud del punto de inflexión (dq/dy = 0).
-    Devuelve: (u_s, region_bool, satisfecho_bool)
+    con ū_s = ū en un punto de inflexión (dq/dy = 0).
+    El perfil del CLLJ tiene VARIOS puntos de inflexión: se evalúa cada uno y
+    el criterio se cumple si se cumple para alguno.
+    Devuelve: (u_s del primer punto que lo cumple, region_bool, satisfecho_bool)
     """
     sign = np.sign(dqdy)
     crossings = np.where(np.diff(sign) != 0)[0]
     if crossings.size == 0:
         return np.nan, np.zeros_like(dqdy, dtype=bool), False
-    i0 = crossings[0]
-    denom = dqdy[i0] - dqdy[i0 + 1]
-    frac = dqdy[i0] / denom if denom != 0 else 0.0
-    u_s = u_profile[i0] + frac * (u_profile[i0 + 1] - u_profile[i0])
-    region = dqdy * (u_profile - u_s) < 0
-    return u_s, region, bool(region.any())
+    for i0 in crossings:
+        denom = dqdy[i0] - dqdy[i0 + 1]
+        frac = dqdy[i0] / denom if denom != 0 else 0.0
+        u_s = u_profile[i0] + frac * (u_profile[i0 + 1] - u_profile[i0])
+        region = dqdy * (u_profile - u_s) < 0
+        if region.any():
+            return u_s, region, True
+    return np.nan, np.zeros_like(dqdy, dtype=bool), False
 
 
 # ===============================================================
 # 4) CÁLCULO DE DIAGNÓSTICOS (campos)
 # ===============================================================
+# --- Latitud y máscara del interior (excluye el taper) ---
+lat = LAT_MIN + y / M_LAT                                  # °N
+interior = (lat >= LAT_MIN + TAPER_DEG) & (lat <= LAT_MAX - TAPER_DEG)
+y_in = y[interior]
+
 uv = eddy_momentum_flux(u_prime, v_prime)                          # (nt, ny)
-eke, eke_int = eddy_kinetic_energy(u_prime, v_prime, y)            # (nt,ny), (nt,)
-cbt, cbt_int = barotropic_conversion(u_prime, v_prime, u_xmean, y) # (nt,ny), (nt,)
+eke, _ = eddy_kinetic_energy(u_prime, v_prime, y)                  # (nt, ny)
+cbt, _ = barotropic_conversion(u_prime, v_prime, u_xmean, y)       # (nt, ny)
 dqdy = rayleigh_kuo(beta, u_profile, y)                            # (ny,)
+
+# Integrales meridionales SOLO en el interior: en el taper la cizalladura es
+# artificial y contaminaría la CBT integrada (y el presupuesto EKE vs CBT).
+eke_int = _trapz(eke[:, interior], y_in, axis=1)                   # (nt,)
+cbt_int = _trapz(cbt[:, interior], y_in, axis=1)                   # (nt,)
 
 # Perfiles promediados en el tiempo
 uv_time   = uv.mean(axis=0)               # [u'v'](y)
@@ -158,11 +241,51 @@ eke_time  = eke.mean(axis=0)             # EKE(y)
 dudy_time = np.gradient(u_profile, y)    # dū/dy (y)
 eke_domain_mean = eke.mean(axis=1)       # EKE media de dominio(t) [m^2/s^2] (para validación cruzada)
 
-cbt_total = _trapz(cbt_time, y)          # escalar
+cbt_total = _trapz(cbt_time[interior], y_in)   # escalar, interior
 
-# --- Latitud y máscara del interior (excluye el taper) ---
-lat = LAT_MIN + y / M_LAT                                  # °N
-interior = (lat >= LAT_MIN + TAPER_DEG) & (lat <= LAT_MAX - TAPER_DEG)
+# --- Presupuesto: dEKE_int/dt = CBT_int + residuo ---
+# residuo = flujo de energía a través de los bordes del interior + disipación
+#           + trabajo del forzamiento (este último solo durante la inyección)
+deke_dt = np.gradient(eke_int, times)          # [m^3/s^3]
+residuo = deke_dt - cbt_int                    # [m^3/s^3]
+
+# --- Intensidad del jet en el INTERIOR (marco de tierra) ---
+# El núcleo es el mínimo de ū (flujo del este). max|ū| sobre todo el dominio
+# mediría el borde del taper, no el jet.
+ubar_int_t   = u.mean(axis=2)[:, interior]     # (nt, ny_in)
+jet_core_u   = ubar_int_t.min(axis=1)          # ū del núcleo (negativo) (nt,)
+jet_core_lat = lat[interior][ubar_int_t.argmin(axis=1)]   # latitud del núcleo (nt,)
+
+
+# --- CBT por número de onda zonal (selectividad en escala) ---
+# [u'v'](y) = sum_k  2 Re( U_k conj(V_k) ) / Nx^2   (rfft, 0 < k < Nx/2)
+# CBT_k(y,t) = - cospectro_k(y,t) * dū/dy(y,t)
+# Se recorre el tiempo para no guardar arreglos complejos (nt, ny, nx/2+1).
+nx_ = u_prime.shape[2]
+nk_ = nx_ // 2 + 1
+dudy_t = np.gradient(u_xmean[:, :, 0], y, axis=1)   # (nt, ny)
+cbt_k_all  = np.zeros(nk_)       # promedio temporal, todo el tiempo   (nk,)
+cbt_k_free = np.zeros(nk_)       # promedio temporal, ventanas libres  (nk,)
+n_free = 0
+for it in range(len(times)):
+    Uk = np.fft.rfft(u_prime[it][interior], axis=1)        # (ny_in, nk)
+    Vk = np.fft.rfft(v_prime[it][interior], axis=1)
+    cosp = 2.0 * np.real(Uk * np.conj(Vk)) / nx_**2        # cospectro (ny_in, nk)
+    cosp[:, 0] = 0.0
+    if nx_ % 2 == 0:
+        cosp[:, -1] = cosp[:, -1] / 2.0                    # Nyquist: no se duplica
+    cbt_k_y = -cosp * dudy_t[it][interior][:, None]        # (ny_in, nk)
+    cbt_k_t = _trapz(cbt_k_y, y_in, axis=0)                # integral en el interior (nk,)
+    cbt_k_all += cbt_k_t
+    if free[it]:
+        cbt_k_free += cbt_k_t
+        n_free += 1
+cbt_k_all /= len(times)
+if n_free > 0:
+    cbt_k_free /= n_free
+n_wave = np.arange(nk_)                                    # ciclos en el dominio
+Lx_km = Lx / 1e3
+
 
 # Criterios evaluados SOLO en el interior físico (el taper introduce
 # curvatura artificial en los bordes que no es inestabilidad real)
@@ -224,6 +347,8 @@ def _true_intervals(mask, t_days):
 
 rk_intervals = _true_intervals(rk_sat_t, times / 86400.0)
 fj_intervals = _true_intervals(fj_sat_t, times / 86400.0)
+
+
 
 
 # ===============================================================
@@ -289,13 +414,45 @@ fig.tight_layout()
 fig.savefig(os.path.join(outdir, "04_CBT_perfil.png"), dpi=150)
 plt.close(fig)
 
-# --- Fig 5: Hovmoller de EKE(t, y) ---
-fig, ax = plt.subplots(figsize=(8, 5))
-pc = ax.pcolormesh(times_d, lat, eke.T, shading="auto", cmap="viridis")
-fig.colorbar(pc, ax=ax, label=r"EKE [m$^2$/s$^2$]")
-ax.set_xlabel("tiempo [días]")
-ax.set_ylabel("latitud [°N]")
-ax.set_title("Hovmoller de EKE")
+# --- Fig 5: Hovmoller longitud-tiempo de EKE (promedio latitudinal) ---
+# A diferencia del Hovmoller lat-tiempo (que usa la media zonal y colapsa la
+# longitud), aquí se PROMEDIA en latitud y se conserva la longitud, de modo que
+# la propagación/entrada de las ondas aparece como bandas inclinadas: la
+# pendiente longitud/tiempo es la velocidad de fase (hacia el oeste -> bandas
+# que se corren a menor longitud al avanzar el tiempo).
+# Promedio SOLO en el interior (8-22 °N): en las franjas del taper hay
+# cizalladura artificial. Se recorre el tiempo para no crear otro arreglo
+# (nt, ny, nx) completo.
+eke_lon_t = np.zeros((len(times), u_prime.shape[2]))
+for it in range(len(times)):
+    eke_lon_t[it] = 0.5 * (u_prime[it][interior]**2 + v_prime[it][interior]**2).mean(axis=0)
+# Marco de tierra: sin esto, las pendientes dan la velocidad de fase relativa al
+# marco del modelo (que se mueve con U0), no respecto a tierra.
+eke_lon_t = to_ground_frame(eke_lon_t, times, U0, Lx)
+lon = x / M_LON                              # longitud relativa al borde oeste [°] (0..Lx_deg)
+# Dominio zonal idealizado y extendido (Lx_deg=140°); la longitud NO es geográfica
+# real (la región física de ERA5 es 100W-60W). Por eso se etiqueta como relativa.
+
+# Problema del Hovmoller crudo: la EKE total pulsa fuerte en el tiempo (inyección
+# de eventos + sawtooth), lo que mete un rayado horizontal que tapa la propagación.
+# Solución: graficar la ANOMALÍA respecto a la media zonal de cada instante,
+#   EKE'(lon,t) = EKE(lon,t) - <EKE>_lon(t),
+# que elimina el pulso global (igual en toda longitud) y deja ver las bandas
+# inclinadas de los paquetes que se propagan. Escala de color simétrica y
+# acotada por percentil para que los picos no aplasten el resto.
+eke_anom = eke_lon_t - eke_lon_t.mean(axis=1, keepdims=True)   # (nt, nx)
+vmax = np.nanpercentile(np.abs(eke_anom), 98)
+
+fig, ax = plt.subplots(figsize=(8, 6))
+pc = ax.pcolormesh(lon, times_d, eke_anom, shading="gouraud", cmap="RdBu_r",
+                   vmin=-vmax, vmax=vmax)
+fig.colorbar(pc, ax=ax, label=r"EKE$'$ (anomalía zonal) [m$^2$/s$^2$]")
+ax.set_xlabel("longitud relativa [°]")
+ax.set_ylabel("tiempo [días]")
+ax.set_title("Hovmoller longitud-tiempo de EKE (promedio 8-22 °N, marco de tierra)\n"
+             "anomalía respecto a la media zonal de cada instante")
+# Convención meteorológica clásica: tiempo creciendo hacia abajo. Descomenta si lo prefieres:
+# ax.invert_yaxis()
 fig.tight_layout()
 fig.savefig(os.path.join(outdir, "05_hovmoller_EKE.png"), dpi=150)
 plt.close(fig)
@@ -311,7 +468,7 @@ ax2.plot(times_d, cbt_int, color="navy", label=r"CBT$_{int}$(t)")
 ax2.axhline(0, color="gray", lw=0.5)
 ax2.set_ylabel(r"CBT$_{int}$ [m$^3$/s$^3$]", color="navy")
 ax2.tick_params(axis="y", labelcolor="navy")
-ax1.set_title("Presupuesto energético temporal (campos)")
+ax1.set_title("Presupuesto energético temporal (campos, interior sin taper)")
 fig.tight_layout()
 fig.savefig(os.path.join(outdir, "06_presupuesto_temporal.png"), dpi=150)
 plt.close(fig)
@@ -366,6 +523,70 @@ fig.tight_layout()
 fig.savefig(os.path.join(outdir, "15_criterio_vs_EKE.png"), dpi=150)
 plt.close(fig)
 
+# --- Fig 16: velocidades máximas vs tiempo (total, jet, perturbación) ---
+# Tres nociones de "velocidad máxima" en cada instante:
+#   total : max sobre (y,x) de sqrt(u^2+v^2)        -> viento más fuerte del dominio
+#   jet   : max sobre y de |ū(y,t)|  (media zonal)  -> intensidad del jet
+#   pert  : max sobre (y,x) de sqrt(u'^2+v'^2)       -> ondas (perturbación)
+# Interior solamente, y recorriendo el tiempo para no crear arreglos (nt, ny, nx).
+speed_total = np.zeros(len(times))
+speed_pert  = np.zeros(len(times))
+for it in range(len(times)):
+    speed_total[it] = np.sqrt(u[it][interior]**2 + v[it][interior]**2).max()
+    speed_pert[it]  = np.sqrt(u_prime[it][interior]**2 + v_prime[it][interior]**2).max()
+speed_jet = np.abs(jet_core_u)               # |ū| en el núcleo (interior, marco de tierra)
+
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(times_d, speed_total, color="black",   lw=1.2, label=r"total  máx$\sqrt{u^2+v^2}$ (interior)")
+ax.plot(times_d, speed_jet,   color="navy",    lw=1.2, label=r"jet  $|\bar{u}|$ en el núcleo")
+ax.plot(times_d, speed_pert,  color="crimson", lw=1.2, label=r"perturbación  máx$\sqrt{u'^2+v'^2}$ (interior)")
+ax.set_xlabel("tiempo [días]"); ax.set_ylabel("velocidad [m/s]")
+ax.set_title("Velocidades máximas (interior 8-22 °N, marco de tierra)")
+ax.legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(os.path.join(outdir, "16_velocidades_maximas.png"), dpi=150)
+plt.close(fig)
+
+# --- Fig 18: presupuesto con residuo, ventanas de inyección sombreadas ---
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.fill_between(times_d, 0, 1, where=injecting, color="gray", alpha=0.25,
+                transform=ax.get_xaxis_transform(), label="inyección")
+ax.plot(times_d, deke_dt, color="crimson", lw=1.0, label=r"$d\,\mathrm{EKE}_{int}/dt$")
+ax.plot(times_d, cbt_int, color="navy", lw=1.0, label=r"CBT$_{int}$")
+ax.plot(times_d, residuo, color="darkgreen", lw=1.0, label="residuo (flujo + disipación + forzamiento)")
+ax.axhline(0, color="k", lw=0.5)
+if free.any():
+    ylim = np.nanpercentile(np.abs(np.concatenate([deke_dt[free], cbt_int[free], residuo[free]])), 99.5)
+    ax.set_ylim(-1.3 * ylim, 1.3 * ylim)   # escala de las ventanas libres
+ax.set_xlabel("tiempo [días]"); ax.set_ylabel(r"[m$^3$/s$^3$]")
+ax.set_title("Presupuesto de EKE en el interior: dEKE/dt = CBT + residuo")
+ax.legend(fontsize=8, loc="upper right")
+fig.tight_layout()
+fig.savefig(os.path.join(outdir, "18_presupuesto_residuo.png"), dpi=150)
+plt.close(fig)
+
+# --- Fig 19: CBT por longitud de onda zonal ---
+k_plot = np.arange(1, min(nk_, 41))          # n = 1..40 (lambda >= ~375 km)
+lam_plot = Lx_km / k_plot
+fig, ax = plt.subplots(figsize=(9, 4.5))
+ax.bar(k_plot - 0.2, cbt_k_all[k_plot], width=0.4, color="gray", label="todo el tiempo")
+if n_free > 0:
+    ax.bar(k_plot + 0.2, cbt_k_free[k_plot], width=0.4, color="crimson", label="ventanas libres")
+ax.axhline(0, color="k", lw=0.5)
+ax.set_ylabel(r"CBT$_{int}$(n) [m$^3$/s$^3$]")
+ticks_n = [1, 2, 4, 5, 6, 10, 15, 20, 30, 40]
+ticks_lab = []
+for n in ticks_n:
+    ticks_lab.append(f"{n}\n{Lx_km/n:.0f}")
+ax.set_xticks(ticks_n)
+ax.set_xticklabels(ticks_lab, fontsize=8)
+ax.set_xlabel("número de onda zonal n  /  longitud de onda [km]")
+ax.set_title("Conversión barotrópica por escala zonal (interior)")
+ax.legend(fontsize=8)
+fig.tight_layout()
+fig.savefig(os.path.join(outdir, "19_CBT_por_escala.png"), dpi=150)
+plt.close(fig)
+
 
 # ===============================================================
 # 6) FIGURAS DE LOS DIAGNÓSTICOS DE FLUIDSIM (punto 1)
@@ -381,11 +602,13 @@ try:
     axa.plot(sm_t, spatial_means["E"], "o-", color="darkred")
     axa.set_xlabel("tiempo [días]"); axa.set_ylabel("E [m$^2$/s$^2$]")
     axa.set_title("Energía cinética global")
-    axb.plot(sm_t, spatial_means["epsK_tot"], "o-", color="teal", label="disipación epsK")
-    axb.plot(sm_t, spatial_means["PK_tot"], "s-", color="darkorange", label="inyección PK")
+    # Se omite el primer punto (t=0): el arranque numérico produce un pico enorme
+    # de disipación que aplasta la escala y oculta el balance en régimen.
+    axb.plot(sm_t[1:], spatial_means["epsK_tot"][1:], "o-", ms=3, color="teal", label="disipación epsK")
+    axb.plot(sm_t[1:], spatial_means["PK_tot"][1:], "s-", ms=3, color="darkorange", label="inyección PK")
     axb.axhline(0, color="gray", lw=0.5)
     axb.set_xlabel("tiempo [días]"); axb.set_ylabel("[m$^2$/s$^3$]")
-    axb.set_title("Disipación vs. inyección"); axb.legend(fontsize=8)
+    axb.set_title("Disipación vs. inyección (sin transitorio inicial)"); axb.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(os.path.join(outdir, "08_spatial_means.png"), dpi=150)
     plt.close(fig)
@@ -453,11 +676,22 @@ try:
     kh = seb["kh"][1:]                       # ignora kh=0
     T = seb["transfer_E"][:, 1:]             # (nt, nkh-1)
     # escala de color simétrica en torno a 0 (transferencia cambia de signo)
-    vmax = np.nanpercentile(np.abs(T), 99)   # percentil 99 para que un outlier no aplaste el color
+    # Escala logarítmica simétrica: la transferencia abarca varios órdenes de
+    # magnitud y con escala lineal casi todo queda saturado.
+    vmax = np.nanmax(np.abs(T))
+    lin = np.nanpercentile(np.abs(T[T != 0]), 50) if np.any(T != 0) else vmax * 1e-6
     fig, ax = plt.subplots(figsize=(9, 5.5))
     pc = ax.pcolormesh(kh, t_d, T, shading="auto", cmap="RdBu_r",
-                       vmin=-vmax, vmax=vmax)
+                       norm=matplotlib.colors.SymLogNorm(linthresh=lin, vmin=-vmax, vmax=vmax))
     ax.set_xscale("log")
+    # Recorte MANUAL del eje kh para quitar el espacio blanco de la derecha.
+    # Los métodos automáticos (umbral o acumulado) no sirven aquí: la transferencia
+    # tiene una cola larga de valores minúsculos repartidos en miles de kh que
+    # cuenta como "señal". Fija KH_MAX a mano según dónde muere la física en TU
+    # figura (mira dónde se acaba el color); None = sin recorte.
+    KH_MAX = 2.0e-5     # [rad/m]  <-- ajusta a ojo si hace falta
+    if KH_MAX is not None:
+        ax.set_xlim(kh[0], KH_MAX)
     ax.set_xlabel(r"$k_h$ [rad/m]"); ax.set_ylabel("tiempo [días]")
     ax.set_title("Presupuesto espectral de energía\n(rojo: la escala gana E, azul: pierde)")
     fig.colorbar(pc, ax=ax, label="transferencia de E")
@@ -498,15 +732,23 @@ try:
         fig.tight_layout()
         fig.savefig(os.path.join(outdir, "13_validacion_cruzada_EKE.png"), dpi=150)
         plt.close(fig)
+
+        # Fig 17: A_jet(t) = proyección de zeta_bar sobre zeta_jet objetivo.
+        # Prueba de que el jet se sostiene: ≈ 1 sin ondas; con ondas, cuánto
+        # le quitan y si se recupera.
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        ax.plot(jt, jet_diag["A_jet"], color="navy", lw=1.2)
+        ax.axhline(1.0, color="gray", ls="--", lw=0.8, label="jet objetivo (A = 1)")
+        ax.set_xlabel("tiempo [días]"); ax.set_ylabel(r"$A_{jet}$")
+        ax.set_title("Amplitud relativa del jet (proyección sobre el perfil ERA5)")
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(os.path.join(outdir, "17_A_jet.png"), dpi=150)
+        plt.close(fig)
 except Exception as e:
     print(f"[aviso] no se pudo graficar jet_diagnostics: {e}")
 
-# --- catálogo de ondas (para comparar escalas inyectadas con los espectros) ---
-wave_cat = None
-try:
-    wave_cat = load_wave_catalog(directory)
-except Exception as e:
-    print(f"[aviso] no se pudo leer wave_catalog: {e}")
+# (el catálogo de ondas ya se cargó en la sección 4, junto con las ventanas libres)
 
 
 # ===============================================================
@@ -514,7 +756,7 @@ except Exception as e:
 # ===============================================================
 L = []
 L.append("=" * 60)
-L.append("RESUMEN DE DIAGNÓSTICOS - INESTABILIDAD BAROTRÓPICA")
+L.append("RESUMEN DE DIAGNÓSTICOS - INTERCAMBIO BAROTRÓPICO JET-ONDAS")
 L.append("=" * 60)
 L.append(f"Directorio de datos : {directory}")
 L.append(f"Snapshots (nt)      : {len(times)}")
@@ -524,13 +766,17 @@ L.append(f"Interior analizado  : {LAT_MIN+TAPER_DEG:.0f}-{LAT_MAX-TAPER_DEG:.0f}
 L.append("")
 
 # --- Configuración del experimento (config propia + params de FluidSim) ---
-cfg = load_config(directory)
-params_xml = load_params_xml(directory)
+# (cfg y params_xml ya se cargaron en la sección 1)
 if cfg is not None or params_xml is not None:
     L.append("--- Configuracion del experimento ---")
     if cfg is not None:
         L.append(f"  Forzamiento de ondas : {cfg.get('ACTIVE_WAVES')}")
-        L.append(f"  Nudging del jet      : {cfg.get('ACTIVE_JET_NUDGING')}")
+        if "ACTIVE_JET_FORCING" in cfg:
+            L.append(f"  Forzamiento del jet  : {cfg['ACTIVE_JET_FORCING']}  (F = D(zeta_jet))")
+        else:
+            L.append(f"  Nudging del jet      : {cfg.get('ACTIVE_JET_NUDGING')}  (version vieja)")
+        L.append(f"  U0 (marco del modelo): {U0:.3f} m/s  (sumado a ux en este analisis)")
+        L.append(f"  beta usado           : {beta:.4e} s^-1 m^-1")
         jp = cfg.get("JET_PARAMS")
         if jp:
             centros = ", ".join(f"{g[0]:.2f}" for g in jp)
@@ -572,13 +818,50 @@ L.append("  (Nota: el promedio de 90 días 'lava' el jet; por eso el criterio")
 L.append("   se evalua por snapshot. Ver figs 14-15.)")
 L.append("")
 L.append("--- Conversion barotropica (campos) ---")
-L.append(f"  CBT_total (temporal + integral en y) = {cbt_total:.3e} m^3/s^3")
+L.append(f"  CBT_total (temporal + integral en y, interior) = {cbt_total:.3e} m^3/s^3")
 if cbt_total > 0:
-    L.append("  CBT_total > 0 -> energia neta del JET hacia las ONDAS (inestabilidad activa)")
+    L.append("  CBT_total > 0 -> transferencia neta del JET hacia las ONDAS")
+    L.append("  (no implica crecimiento de las ondas: ver presupuesto con residuo)")
 else:
-    L.append("  CBT_total < 0 -> las ondas refuerzan el jet")
+    L.append("  CBT_total < 0 -> transferencia neta de las ONDAS hacia el JET")
 j_max = np.argmax(eke_time)
 L.append(f"  Maximo de EKE(y) en {lat[j_max]:.2f} N")
+j_cbt = np.argmax(np.where(interior, cbt_time, -np.inf))
+L.append(f"  Maximo de CBT(y) en el interior en {lat[j_cbt]:.2f} N")
+L.append("")
+
+L.append("--- Presupuesto de EKE en el interior: dEKE/dt = CBT + residuo ---")
+L.append(f"  Ventanas libres: {free.sum()}/{len(times)} snapshots")
+if free.any():
+    m_deke = deke_dt[free].mean()
+    m_cbt  = cbt_int[free].mean()
+    m_res  = residuo[free].mean()
+    L.append(f"  Medias en ventanas libres [m^3/s^3]:  dEKE/dt = {m_deke:+.3e}   "
+             f"CBT = {m_cbt:+.3e}   residuo = {m_res:+.3e}")
+    if m_deke < 0 and m_cbt > 0 and m_res < 0:
+        L.append(f"  -> las ondas DECAEN aunque el jet les da energia; el jet repone "
+                 f"{100*m_cbt/abs(m_res):.0f}% de las perdidas (residuo)")
+    elif m_deke > 0 and m_cbt > 0:
+        L.append(f"  -> las ondas CRECEN y la CBT explica "
+                 f"{100*m_cbt/m_deke:.0f}% del crecimiento")
+L.append("")
+
+L.append("--- CBT por escala zonal (interior) ---")
+k_all_max = int(np.argmax(np.abs(cbt_k_all[1:])) + 1)   # escala con mayor |CBT|
+L.append(f"  Todo el tiempo   : mayor |CBT| en n = {k_all_max}  (lambda ~ {Lx_km/k_all_max:.0f} km), "
+         f"CBT = {cbt_k_all[k_all_max]:.3e} m^3/s^3")
+if n_free > 0:
+    k_free_max = int(np.argmax(np.abs(cbt_k_free[1:])) + 1)
+    L.append(f"  Ventanas libres  : mayor |CBT| en n = {k_free_max}  (lambda ~ {Lx_km/k_free_max:.0f} km), "
+             f"CBT = {cbt_k_free[k_free_max]:.3e} m^3/s^3")
+L.append(f"  Suma sobre n (todo el tiempo) = {cbt_k_all[1:].sum():.3e}  "
+         f"(debe coincidir con CBT_total = {cbt_total:.3e})")
+L.append("")
+
+L.append("--- Jet en el interior (marco de tierra) ---")
+L.append(f"  u del nucleo: {jet_core_u[0]:+.2f} -> {jet_core_u[-1]:+.2f} m/s  "
+         f"(media {jet_core_u.mean():+.2f}, mas debil {jet_core_u.max():+.2f})")
+L.append(f"  latitud del nucleo: {jet_core_lat[0]:.2f} -> {jet_core_lat[-1]:.2f} N")
 L.append("")
 
 if spatial_means is not None:
@@ -605,10 +888,14 @@ if spec1d is not None:
 if jet_diag is not None and jet_diag["t_days"].size > 0:
     kz, ke = jet_diag["KE_zonal"], jet_diag["KE_eddy"]
     L.append("--- Energia jet vs eddies (jet_diagnostics) ---")
-    L.append(f"  KE_zonal: {kz[0]:.4f} -> {kz[-1]:.4f}")
+    L.append(f"  KE_zonal: {kz[0]:.4f} -> {kz[-1]:.4f}"
+             + ("  (incluye U0)" if "U0_frame_ms" in cfg_ else "  (sin U0, version vieja)"))
+    if "A_jet" in jet_diag:
+        A = jet_diag["A_jet"]
+        L.append(f"  A_jet   : {A[0]:.3f} -> {A[-1]:.3f}  (min {A.min():.3f})")
     L.append(f"  KE_eddy : {ke[0]:.4f} -> {ke[-1]:.4f}")
-    if kz[-1] < kz[0] and ke[-1] > ke[0]:
-        L.append("  -> jet PIERDE energia y eddies GANAN: firma de inestabilidad barotropica")
+    L.append("  (KE_eddy incluye la energia inyectada por el forzamiento de ondas;")
+    L.append("   el intercambio jet->ondas se mide con la CBT, no con este balance)")
     L.append("")
 
 L.append("=" * 60)

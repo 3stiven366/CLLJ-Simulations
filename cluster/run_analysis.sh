@@ -1,18 +1,22 @@
-#!/bin/bash
-#SBATCH --partition=shared
-#SBATCH --account=ID
-#SBATCH --time=1:00:00
+#!/bin/bash -l
+#SBATCH --partition=mpi
+#SBATCH --account=c6601
+#SBATCH --time=24:00:00
 #SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --job-name=ex_job_name
-#SBATCH --output=ex_job_name_%j.log
-#SBATCH --mail-user=user@email.com
+#SBATCH --ntasks=64
+#SBATCH --job-name=Analysis_CLLJ_N2
+#SBATCH --output=Analysis_CLLJ_N2_%j.log
+#SBATCH --mail-user=estiven.hernandez@ucr.ac.cr
 #SBATCH --mail-type=END,FAIL
 
 
 cd ~/fluidsim_pixi/env-fluidsim-mpi
 eval "$(pixi shell-hook)"
 
-cd ~/CLLJ-Simulations/analysis
-python post-processing-data.py
+
+RUN_DIR=/home/estiven.hernandez/Sim_data/barotropic_cllj_W_N/Experimento1
+
+
+cd ~/Inestabilidad_Barotropica/analysis
+srun --mpi=pmix python processing_data.py "$RUN_DIR"
 
